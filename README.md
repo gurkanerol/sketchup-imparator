@@ -1,5 +1,7 @@
 # SketchUp Imparator
 
+[![English](https://img.shields.io/badge/English-2563eb)](README.md) [![Türkçe](https://img.shields.io/badge/T%C3%BCrk%C3%A7e-dc2626)](README.tr.md)
+
 Native SketchUp (`.skp`) importer for Blender. No proprietary SketchUp SDK, no
 compiled bindings — parsing is done by the bundled [OpenSKP](https://github.com/iamahsanmehmood/openskp)
 reader, so the add-on installs like any other Blender extension.

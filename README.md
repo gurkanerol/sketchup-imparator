@@ -3,7 +3,8 @@
 [![English](https://img.shields.io/badge/English-2563eb)](#english) [![Türkçe](https://img.shields.io/badge/T%C3%BCrk%C3%A7e-dc2626)](#turkce)
 
 <a id="english"></a>
-
+<details open>
+<summary><strong>English</strong></summary>
 
 Native SketchUp (`.skp`) importer for Blender. No proprietary SketchUp SDK, no
 compiled bindings — parsing is done by the bundled [OpenSKP](https://github.com/iamahsanmehmood/openskp)
@@ -134,11 +135,11 @@ in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
   C API contributions.
 - **Ahsan Mehmood** — OpenSKP.
 
----
+</details>
 
 <a id="turkce"></a>
-
-## Türkçe
+<details>
+<summary><strong>Türkçe</strong></summary>
 
 Blender için yerel SketchUp (`.skp`) içe aktarıcı. Tescilli SketchUp SDK'sı
 yok, derlenmiş bağlamalar yok — ayrıştırma, paketteki
@@ -275,3 +276,5 @@ GPL-3.0-or-later. Paketteki üçüncü taraf bileşenler ve lisansları
 - **Sanjay Mehta, Arindam Mondal, Peter Kirkham** — hiyerarşi, dönüşüm ve
   C API katkıları.
 - **Ahsan Mehmood** — OpenSKP.
+
+</details>

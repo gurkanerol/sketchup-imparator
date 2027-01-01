@@ -10,23 +10,51 @@ builder keeps local and puts on the node instead. Keeping one implementation
 is what makes the two paths agree on triangulation, UV seams, normals and
 front/back handling by construction rather than by parallel maintenance.
 
-Faithful to the pre-existing baked behavior it was extracted from: an
-unpainted face falls back to the caller-supplied ``fallback_color`` for
-color, but its material (and therefore texture tile size) is resolved from
-the face's OWN ``material_id``/``back_material_id`` only - an instance's
-painted material is not consulted for texture purposes here. That is an
-existing characteristic of this port (TypeScript's reference additionally
-falls back to the inherited material itself for texture tile size on
-unpainted faces), preserved rather than changed by this extraction.
+An unpainted face side inherits the material painted on its enclosing
+group/component (``FaceGroupContext.fallback_material``) as a whole -
+colour, texture, transparency and name - the way SketchUp renders it, not
+just that material's colour. Only when nothing up the instance path is
+painted does it fall back to a plain colour: what SketchUp shows on an
+unpainted face, the model's front face colour on one side
+(``fallback_color``) and its back face colour on the other
+(``fallback_back_color``, openskp#533). Without the first rule, a group
+painted with a textured or translucent material (a wood floor, a glass pane)
+imports as a flat, opaque average colour.
+
+Faces are grouped by (color, double_sided, texture, transparency, material
+name): two differently named materials that happen to share a colour stay
+separate groups, so a consumer can keep the SketchUp material names. The
+back copies of faces with no paint on either side form groups of their own
+(``unpainted_back``), so an output that shows one colour per face can leave
+them out.
 """
 
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import _core
 from .errors import SkpParseError
+
+
+_IDENTITY_UV_TRANSFORM: Tuple[float, ...] = (
+    1.0, 0.0, 0.0,
+    0.0, 1.0, 0.0,
+    0.0, 0.0, 1.0,
+)
+
+
+def _uv_transforms_equal(
+    a: Optional[Tuple[float, ...]],
+    b: Optional[Tuple[float, ...]],
+) -> bool:
+    if a is None and b is None:
+        return True
+    va = a if a is not None else _IDENTITY_UV_TRANSFORM
+    vb = b if b is not None else _IDENTITY_UV_TRANSFORM
+    return len(va) == len(vb) and all(x == y for x, y in zip(va, vb))
 
 
 def _invert_3x3(m: Tuple[float, ...]) -> Tuple[float, ...]:
@@ -129,7 +157,10 @@ def resolve_material(
     if mat_id is None:
         return None
     mat_name = material_id_to_name.get(mat_id)
-    return materials.get(mat_name) or materials_by_folder.get(mat_name)
+    if mat_name is None:
+        return None
+    mat = materials.get(mat_name)
+    return mat if mat is not None else materials_by_folder.get(mat_name)
 
 
 def resolve_color(mat: Optional[Dict[str, Any]]) -> Optional[Tuple[int, int, int]]:
@@ -156,8 +187,9 @@ def resolve_transparency(mat: Optional[Dict[str, Any]]) -> float:
     return color_alpha * mat.get("transparency", 1.0)
 
 
-# Key: (color, double_sided, texture_index, transparency).
-FaceGroupKey = Tuple[Tuple[int, int, int], bool, Optional[int], float]
+# Key: (color, double_sided, texture_index, transparency, material_name,
+# unpainted_back).
+FaceGroupKey = Tuple[Tuple[int, int, int], bool, Optional[int], float, Optional[str], bool]
 
 
 @dataclass
@@ -168,13 +200,43 @@ class FaceGroupContext:
     material_id_to_name: Dict[int, str]
     materials: Dict[str, Any]
     materials_by_folder: Dict[str, Any]
-    texture_index_for: Callable[[Optional[Dict[str, Any]]], Optional[int]]
-    # Color an unpainted face falls back to (already resolved by the
-    # caller: the instance's inherited paint color, or the effective
-    # layer's color when nothing is inherited).
+    # (texture, material name) -> index into the scene's textures, or None
+    # when the texture is left out (a format glTF cannot carry)
+    texture_index_for: Callable[..., Optional[int]]
+    # Color an unpainted face side falls back to (already resolved by the
+    # caller: the instance's inherited paint color, or, when nothing is
+    # inherited, the model's front face color or the layer's color).
     fallback_color: Tuple[int, int, int]
     # Identifies the definition in a triangulation failure.
     definition_id: Any
+    # Material painted on the enclosing group/component, inherited whole
+    # (texture, transparency, name) by every unpainted face side. ``None``
+    # when nothing up the instance path is painted.
+    fallback_material: Optional[Dict[str, Any]] = None
+    # The same as fallback_color for a face's back side, where it differs
+    # (the model's back face color). ``None`` means ``fallback_color``.
+    fallback_back_color: Optional[Tuple[int, int, int]] = None
+    # Per-face tag colour lookup (``f_data.get("layer") -> (r, g, b) | None``),
+    # set when ``unpainted_faces == "tag"`` (or the file carries no style face
+    # colours) and no material is inherited from an enclosing instance (#697).
+    face_tag_color: Optional[Callable[[Any], Optional[Tuple[int, int, int]]]] = None
+    # Whether faces carrying SketchUp's own *Hide* flag are emitted. SketchUp
+    # does not draw them, so :func:`openskp.scene.build_scene` and
+    # :func:`openskp.instanced_scene.build_instanced_scene` turn this off
+    # unless asked to keep them.
+    include_hidden: bool = False
+
+
+def unpainted_style_colors(
+    parsed: Dict[str, Any], unpainted_faces: str
+) -> Optional[Tuple[Tuple[int, int, int], Tuple[int, int, int]]]:
+    """(front, back) color of a face side with no paint on it or up its
+    instance path, or ``None`` to use its layer's color: the caller asked
+    for that, or the file's face colors couldn't be read."""
+    if unpainted_faces not in ("style", "tag"):
+        raise ValueError(f'unpainted_faces must be "style" or "tag", not {unpainted_faces!r}')
+    colors = parsed.get("face_colors") if unpainted_faces == "style" else None
+    return (tuple(colors[0]), tuple(colors[1])) if colors else None
 
 
 def _add_face_side(
@@ -189,15 +251,25 @@ def _add_face_side(
     uv_transform: Optional[Tuple[float, ...]],
     xr: Tuple[float, float, float],
     yr: Tuple[float, float, float],
-    texture_index_for: Callable[[Optional[Dict[str, Any]]], Optional[int]],
+    texture_index_for: Callable[..., Optional[int]],
+    unpainted_back: bool = False,
 ) -> None:
     tex = mat.get("texture") if mat else None
+    material_name = mat.get("name") if mat else None
     # faces are batched per emitted material, so the texture has to be
     # part of the key too - otherwise two differently-textured faces with
     # the same average color end up in one group with one image
-    tex_index = texture_index_for(tex)
+    tex_index = texture_index_for(tex, material_name)
     transparency = resolve_transparency(mat)
-    key = (color, double_sided, tex_index, transparency)
+    colorized = bool(mat.get("colorized")) if mat and tex_index is not None else False
+    colorize_type = int(mat.get("colorize_type") or 0) if mat and colorized else 0
+    raw_avg = tex.get("avg_color") if colorized and tex else None
+    avg_rgb: Optional[Tuple[int, int, int]] = (
+        (int(raw_avg[0]), int(raw_avg[1]), int(raw_avg[2]))
+        if raw_avg is not None and len(raw_avg) >= 3
+        else None
+    )
+    key = (color, double_sided, tex_index, transparency, material_name, unpainted_back)
     group = face_groups.get(key)
     if group is None:
         group = {
@@ -205,10 +277,15 @@ def _add_face_side(
             "transparency": transparency,
             "double_sided": double_sided,
             "texture_index": tex_index,
+            "material_name": material_name,
+            "colorized": colorized,
+            "colorize_type": colorize_type,
+            "avg_rgb": avg_rgb,
             "local_verts": [],
             "local_uvs": [],
             "normals_accum": [],
             "local_faces": [],
+            "back_triangles": array("I"),
             "local_v_map": {},
         }
         face_groups[key] = group
@@ -253,6 +330,8 @@ def _add_face_side(
                 face_local_map[v_id] = idx
             face_indices.append(idx)
         if len(face_indices) == 3:
+            if reverse:
+                group["back_triangles"].append(len(group["local_faces"]))
             group["local_faces"].append(face_indices)
 
 
@@ -260,22 +339,31 @@ def build_local_face_groups(builder: Any, ctx: FaceGroupContext) -> Dict[FaceGro
     """Group a definition's faces by resolved material identity, in local
     space.
 
-    A face whose front/back resolve to the SAME color is emitted once with
-    ``double_sided`` set; a face whose sides genuinely differ is emitted as
-    two single-sided triangle sets (one normal-wound front, one
-    reverse-wound back) so each side keeps its own color.
+    A face whose front and back resolve to the same material, or are both
+    unpainted with the same colour, is emitted once with ``double_sided`` set;
+    a face whose sides differ is emitted as two single-sided triangle sets
+    (one normal-wound front, one reverse-wound back) so each side keeps its
+    own material and colour.
     """
     face_groups: Dict[FaceGroupKey, Dict[str, Any]] = {}
+    fallback_back_color = ctx.fallback_back_color if ctx.fallback_back_color is not None else ctx.fallback_color
 
     for f_id, f_data in builder.faces.items():
+        if not ctx.include_hidden and f_data.get("hidden"):
+            continue
         front_mat = resolve_material(
             f_data.get("material_id"), ctx.material_id_to_name, ctx.materials, ctx.materials_by_folder
-        )
+        ) or ctx.fallback_material
         back_mat = resolve_material(
             f_data.get("back_material_id"), ctx.material_id_to_name, ctx.materials, ctx.materials_by_folder
+        ) or ctx.fallback_material
+        face_fallback = (
+            ctx.face_tag_color(f_data.get("layer"))
+            if ctx.face_tag_color is not None and (front_mat is None or back_mat is None)
+            else None
         )
-        front_color = resolve_color(front_mat) or ctx.fallback_color
-        back_color = resolve_color(back_mat) or ctx.fallback_color
+        front_color = resolve_color(front_mat) or face_fallback or ctx.fallback_color
+        back_color = resolve_color(back_mat) or face_fallback or fallback_back_color
 
         loops = []
         for loop in f_data["loops"]:
@@ -295,14 +383,34 @@ def build_local_face_groups(builder: Any, ctx: FaceGroupContext) -> Dict[FaceGro
 
         fn = f_data["normal"]
         xr, yr = face_uv_basis(fn)
+        front_uv = f_data.get("uv_transform")
+        back_uv = f_data.get("uv_transform_back")
 
-        if front_color == back_color:
+        same_side = (
+            front_color == back_color
+            if front_mat is None and back_mat is None
+            else front_mat is back_mat
+        )
+        # SketchUp positions a texture separately on each side of a face, and a
+        # side that inherits its material from an enclosing instance uses that
+        # material's unpositioned tile projection. A double-sided set carries
+        # only the front UVs, so emit the two sides separately whenever their
+        # effective placements differ.
+        if (
+            same_side
+            and front_mat is not None
+            and front_mat.get("texture")
+            and not _uv_transforms_equal(front_uv, back_uv)
+        ):
+            same_side = False
+        if same_side:
             _add_face_side(face_groups, builder, triangles, fn, front_color, True, False, front_mat,
-                           f_data.get("uv_transform"), xr, yr, ctx.texture_index_for)
+                           front_uv, xr, yr, ctx.texture_index_for)
         else:
             _add_face_side(face_groups, builder, triangles, fn, front_color, False, False, front_mat,
-                           f_data.get("uv_transform"), xr, yr, ctx.texture_index_for)
+                           front_uv, xr, yr, ctx.texture_index_for)
             _add_face_side(face_groups, builder, triangles, fn, back_color, False, True, back_mat,
-                           f_data.get("uv_transform_back"), xr, yr, ctx.texture_index_for)
+                           back_uv, xr, yr, ctx.texture_index_for,
+                           unpainted_back=front_mat is None and back_mat is None)
 
     return face_groups

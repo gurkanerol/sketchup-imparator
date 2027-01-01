@@ -3,7 +3,7 @@
 SketchUp Imparator is GPL-3.0-or-later. It bundles or installs the following
 third-party components.
 
-## OpenSKP 1.5.0 — MIT
+## OpenSKP 1.8.0 — MIT
 
 Vendored under `_vendor/openskp/` (full licence: `_vendor/openskp/LICENSE`),
 byte-for-byte the upstream PyPI release - no file in it is modified.

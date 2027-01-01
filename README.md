@@ -13,9 +13,9 @@ reader, so the add-on installs like any other Blender extension.
 - **Clean geometry.** Faces are triangulated with `mapbox_earcut`, then
   coplanar triangles are merged into ngons (faces with holes keep their
   holes); flat shading is applied. Loose edges go to an `Edges` collection (you can hide/show it manually).
-- **Small package.** The whole extension zip is ~461 KB: three wheels
-  (`defusedxml`, plus `mapbox_earcut` at 66 KB per Python ABI) and
-  pure-Python parsing. `shapely`
+- **Small package.** The whole extension zip is ~1.3 MB: wheels
+  (`defusedxml`, plus `mapbox_earcut` per platform/Python ABI - Blender
+  installs only the matching one) and pure-Python parsing. `shapely`
   is optional upstream and is not bundled — install it yourself only if you
   need the overlapping-hole union path.
 - **Baked UVs.** Texture coordinates arrive per-vertex from SketchUp, so one
@@ -66,10 +66,10 @@ Blender resolves them for the running Python version.
 
 ## Compatibility
 
-- Blender **4.2+** (verified on 4.2 and 5.2).
-- macOS Apple Silicon (`macos-arm64`). The wheels are the only platform-bound
-  part; adding Windows/Linux would mean adding their wheels to `wheels/` and to
-  `platforms` in the manifest.
+- Blender **4.2+** (verified on 4.2, 5.2 and 5.3).
+- Windows x64, macOS Apple Silicon and Linux x64. One extension zip serves
+  all three: Blender installs only the `mapbox_earcut` wheel matching the
+  running platform and Python ABI (cp311 = Blender 4.2-5.0, cp313 = 5.1+).
 - SketchUp files up to and including 2025.x (whatever OpenSKP reads).
 
 ## How it works

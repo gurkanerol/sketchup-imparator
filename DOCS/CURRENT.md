@@ -1,22 +1,24 @@
-# SketchUp Imparator — Güncel Durum (2026.7.0)
+# SketchUp Imparator — Güncel Durum (2026.7.1)
 
 Bu sürüm, tescilli `SketchUpAPI.framework` bağımlılığını tamamen kaldırır.
 `.skp` dosyaları, gömülü (vendored) [OpenSKP](https://github.com/iamahsanmehmood/openskp)
 ayrıştırıcısıyla okunur; eklenti derlenmiş ikili dosya içermez.
 
 ## Kurulum
-- Blender **4.2+** (4.2 ve 5.2 üzerinde doğrulandı), platform `macos-arm64`.
-- `dist/sketchup_imparator-2026.7.0.zip` → **Edit > Preferences > Get Extensions >
+- Blender **4.2+** (4.2, 5.2 ve 5.3 üzerinde doğrulandı), platformlar `windows-x64`, `macos-arm64`, `linux-x64`.
+- `dist/sketchup_imparator-2026.7.1.zip` → **Edit > Preferences > Get Extensions >
   Install from Disk…**
-- `wheels/` içindeki `defusedxml` ve `mapbox_earcut` (cp311 + cp313)
-  tekerlekleri ilk etkinleştirmede eklentinin yerel site-packages'ine
-  kurulur. `shapely` gömülü değil (2 ABI için 3.0 MB, GEOS taşıyor) —
+- `wheels/` içindeki `defusedxml` ve `mapbox_earcut` (cp311 + cp313,
+  üç platform) tekerlekleri ilk etkinleştirmede eklentinin yerel
+  site-packages'ine kurulur; Blender yalnızca çalışan platforma ve
+  Python ABI'sine uyanı kurar. `shapely` gömülü değil (2 ABI için 3.0 MB, GEOS taşıyor) —
   `shapely_fallback.py` üst üste binen delik birleştirmesini atlar. Bu,
   delikler çakışmıyorken openskp'nin kendi birleştirmesinin verdiği sonuçla
   birebir aynı: shapely 2.2.0 ile **ve** olmadan aynı 157.840 üçgen.
-- **Paket boyutu: 461 KB** (4.98 MB'dan shapely çıkarılarak).
-- **Vendor değişmez:** `_vendor/openskp/` PyPI `openskp 1.5.0` ile
-  `diff -rq` farkı **yalnızca** bizim eklediğimiz `LICENSE`. Gereksinimler
+- **Paket boyutu: ~1.3 MB**.
+- **Vendor değişmez:** `_vendor/openskp/` upstream `openskp 1.8.0`
+  (`packages/python/src/openskp`) ile birebir aynı; fark **yalnızca**
+  bizim eklediğimiz `LICENSE`. Gereksinimler
   vendor dışında karşılanır: `defusedxml` ve `mapbox_earcut` wheel olarak,
   `shapely` bizim `shapely_fallback.py` ile — hiçbir vendor dosyası
   düzenlenmez.
@@ -64,7 +66,7 @@ ayrıştırıcısıyla okunur; eklenti derlenmiş ikili dosya içermez.
 | --- | --- |
 | `sketchup_imparator/__init__.py` | kayıt, operatörler, panel, reload |
 | `sketchup_imparator/skp_scene.py` | SketchUp → Blender dönüşümü |
-| `sketchup_imparator/_vendor/openskp/` | OpenSKP 1.5.0 (MIT) — PyPI ile birebir aynı, düzenlenmemiş |
+| `sketchup_imparator/_vendor/openskp/` | OpenSKP 1.8.0 (MIT) — upstream ile birebir aynı, düzenlenmemiş |
 | `sketchup_imparator/shapely_fallback.py` | openskp'nin isteğe bağlı delik birleştirmesini atlayan bizim kod |
 | `sketchup_imparator/wheels/` | defusedxml 0.7.1 (PSF) + mapbox_earcut 2.1.0 (cp311 = Blender 4.2-5.0, cp313 = 5.1+) |
 | `blender_manifest.toml` | uzantı manifesti + sürüm kaynağı |
@@ -76,7 +78,7 @@ SDK'ya bağlı `ExportSKP` operatörü.
 ## Build & Test
 ```bash
 python3 build_addons.py
-blender -b --command extension validate dist/sketchup_imparator-2026.7.0.zip
+blender -b --command extension validate dist/sketchup_imparator-2026.7.1.zip
 blender -b --factory-startup --python tests/import_smoke.py -- "/path/to/file.skp"
 ```
 

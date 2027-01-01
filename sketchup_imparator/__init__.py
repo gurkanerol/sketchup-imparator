@@ -35,12 +35,12 @@ You should have received a copy of the GNU General Public License
 along with this program; if not, see http://www.gnu.org/licenses
 """
 
-ADDON_VERSION = "2026.7.0"
+ADDON_VERSION = "2026.7.1"
 
 bl_info = {
     "name": "SketchUp Imparator",
     "author": "gurkanerol, Martijn Berger, Sanjay Mehta, Arindam Mondal, Peter Kirkham",
-    "version": (2026, 7, 0),
+    "version": (2026, 7, 1),
     "blender": (4, 2, 0),
     "description": "Import of native SketchUp (.skp) files (The Imparator 2026 Edition)",
     "wiki_url": "https://github.com/gurkanerol/sketchup-imparator",

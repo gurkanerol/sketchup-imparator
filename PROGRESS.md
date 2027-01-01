@@ -1,5 +1,34 @@
 # Sürüm Notları
 
+## 2026.7.1 — Windows/Linux + OpenSKP 1.8.0
+
+- **Windows ve Linux desteği:** `mapbox_earcut` için `win_amd64` ve
+  `manylinux x86_64` wheel'leri (cp311 + cp313) eklendi; manifest
+  `platforms` artık `windows-x64`, `macos-arm64`, `linux-x64`. Tek zip üç
+  platformda da Install from Disk ile kuruluyor (#1).
+- **OpenSKP 1.8.0:** gömülü ayrıştırıcı 1.8.0'a yükseltildi (#5) —
+  SketchUp 3 / 2016 boyutları / 2019-2020 tag çizgi stilleri dahil daha
+  çok dosya açılıyor; iki yüzlü farklı doku yerleştirmeleri korunuyor;
+  boyanmamış yüzler modelin kendi yüz renklerini alıyor. İthalatçı
+  `include_hidden=True` ile çağırıyor: gizli geometri artık tag
+  koleksiyonlarının görünürlüğüyle taşınıyor, düşürülmüyor. Colourized
+  dokular eskisi gibi Multiply ile tintleniyor (bake kapatıldı; Pillow
+  gerekmiyor). `baseColorFactor` hâlâ sRGB/255 olduğu için
+  `_srgb_to_linear` aynen korundu.
+- **UV bozulması düzeltildi (#3):** farklı texture yerleşimi taşıyan
+  komşu yüzler arasındaki kenarlar UV seam'i olarak işaretleniyor;
+  `dissolve_limit` artık yerleşim sıçramasının üzerinden dissolve
+  yapmıyor (önceden SEAM delimit vardı ama hiçbir kenar işaretli
+  değildi). Ngon sınır takibinde T-junction gibi derecesi 2 olmayan
+  sınır köşesi varsa grup üçgen olarak bırakılıyor — kendini kesen ngon
+  ve diyagonal doku bulaşması oluşmuyor.
+- **Kamera düzeltmesi (#2):** kamera nesnesi önce koleksiyona bağlanıyor,
+  sonra `matrix_basis` atanıyor (bağlanmamış nesneye `matrix_world`
+  atamak Blender 5.x'te depsgraph değerlendirmesinde düşüyordu).
+  Yönü olmayan (eye == target) sahneler atlanıyor.
+- **Root yüzleri:** grup/component dışında, model kökünde çizilen yüzler
+  artık import ediliyor (önceden kök düğümün mesh'i ziyaret edilmiyordu).
+
 ## 2026.7.0 — SDK'sız sürüm
 
 `SketchUpAPI.framework` bağımlılığı tamamen kaldırıldı. Ayrıştırma artık

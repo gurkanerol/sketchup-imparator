@@ -191,7 +191,16 @@ class SkpSceneImporter:
         self.model = skp.parse()
         parsed = getattr(skp, "_parsed", None)
         if parsed is not None:
-            self.scene = build_instanced_scene(parsed)
+            try:
+                # OpenSKP 1.8: keep hidden geometry (tag visibility is carried
+                # by Blender collections, so faces must not be dropped here)
+                # and do not bake colourized textures - the material builder
+                # below re-tints them itself, and baking needs Pillow.
+                self.scene = build_instanced_scene(
+                    parsed, include_hidden=True, _bake_colorized_textures=False
+                )
+            except TypeError:
+                self.scene = build_instanced_scene(parsed)
         else:  # pragma: no cover - OpenSKP caches the parse, but be safe
             self.scene = skp.build_instanced_scene()
         self.owner.skp_model = self.model
@@ -613,6 +622,19 @@ class SkpSceneImporter:
                 v_to_edges[e[0]].append(e)
                 v_to_edges[e[1]].append(e)
 
+            # A boundary vertex with other than two boundary edges (a
+            # T-junction or two regions touching at a point, common where
+            # segmented walls meet) cannot be traced unambiguously: the
+            # greedy walk below would cross into the neighbouring region
+            # and produce a self-intersecting ngon with smeared UVs.  Keep
+            # the group's original triangles instead.
+            if any(len(es) != 2 for es in v_to_edges.values()):
+                for ti in g:
+                    t = tris[ti]
+                    ngons.append([int(t[0]), int(t[1]), int(t[2])])
+                    ngon_mats.append(mat)
+                continue
+
             used_edges = set()
             loops = []
             for start_e in boundary_edges:
@@ -704,6 +726,38 @@ class SkpSceneImporter:
             return new_verts, new_faces, new_corner_uvs
         return new_verts, new_faces, new_corner_uvs, new_mats
 
+    @staticmethod
+    def _uv_seam_edges(faces, face_corner_uvs, eps=1e-6):
+        """Undirected vertex pairs where incident faces disagree on UV.
+
+        Wherever two faces share an edge but give a shared vertex different
+        UVs, the texture placement jumps there (SketchUp positioned a
+        texture per face).  Returns the set of such edges as sorted
+        ``(min_vert, max_vert)`` pairs.
+        """
+        seen = {}
+        seams = set()
+        for face, corner_uvs in zip(faces, face_corner_uvs):
+            n = len(face)
+            for i in range(n):
+                a, b = face[i], face[(i + 1) % n]
+                key = (a, b) if a < b else (b, a)
+                ua = corner_uvs[i]
+                ub = corner_uvs[(i + 1) % n]
+                # UVs keyed by the edge's own endpoints, in stored order.
+                pair_uv = (ua, ub) if key == (a, b) else (ub, ua)
+                prev = seen.get(key)
+                if prev is None:
+                    seen[key] = pair_uv
+                elif (
+                    abs(prev[0][0] - pair_uv[0][0]) > eps
+                    or abs(prev[0][1] - pair_uv[0][1]) > eps
+                    or abs(prev[1][0] - pair_uv[1][0]) > eps
+                    or abs(prev[1][1] - pair_uv[1][1]) > eps
+                ):
+                    seams.add(key)
+        return seams
+
     def _filter_coincident_back_prims(self, resource):
         prims = list(resource.primitives)
         if len(prims) < 2:
@@ -753,9 +807,14 @@ class SkpSceneImporter:
                         if mi is None or mi < 0 or mi >= len(gltf_mats):
                             return False
                         return "baseColorTexture" in gltf_mats[mi].get("pbrMetallicRoughness", {})
-                    if has_tex(i) and not has_tex(j):
+                    tex_i, tex_j = has_tex(i), has_tex(j)
+                    if tex_i and tex_j and prims[i].material_index != prims[j].material_index:
+                        # Both sides carry their own texture/placement:
+                        # keep both, like SketchUp's two-sided face.
+                        continue
+                    if tex_i and not tex_j:
                         drop[j] = True
-                    elif has_tex(j) and not has_tex(i):
+                    elif tex_j and not tex_i:
                         drop[i] = True
                         break
                     else:
@@ -856,6 +915,31 @@ class SkpSceneImporter:
 
             import bmesh
 
+            # Segmented SketchUp faces often carry different texture
+            # placements on coplanar neighbours.  Dissolving across such a
+            # placement jump interpolates UVs between the two placements
+            # and smears the texture diagonally.  Mark every edge whose
+            # two sides disagree on UV at a shared vertex as a seam so the
+            # dissolve respects the jump (delimit already includes SEAM,
+            # but nothing was ever marked).  Seams live on mesh edges;
+            # bmesh picks them up in from_mesh.
+            seam_edges = self._uv_seam_edges(all_ngons, all_corner_uvs)
+            if seam_edges and len(mesh.edges):
+                n_verts = max(len(mesh.vertices), 1)
+                ev = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+                mesh.edges.foreach_get("vertices", ev)
+                ev = ev.reshape(-1, 2)
+                lo = np.minimum(ev[:, 0], ev[:, 1]).astype(np.int64)
+                hi = np.maximum(ev[:, 0], ev[:, 1]).astype(np.int64)
+                keys = lo * n_verts + hi
+                seam_keys = np.fromiter(
+                    (a * n_verts + b for a, b in seam_edges), dtype=np.int64
+                )
+                mask = np.isin(keys, seam_keys)
+                if mask.any():
+                    mesh.edges.foreach_set("use_seam", mask)
+                    mesh.update()
+
             bm = bmesh.new()
             bm.from_mesh(mesh)
             bmesh.ops.dissolve_limit(
@@ -924,8 +1008,15 @@ class SkpSceneImporter:
     def _build_objects(self):
         root_node = self.scene.scene_hierarchy
         self._created = 0
-        # The scene root can carry loose edges of its own (SketchUp's model
-        # root is itself a definition), and it is never visited as a child.
+        # The scene root can carry geometry of its own (SketchUp's model
+        # root is itself a definition: faces drawn at the top level, not in
+        # a group, live there), and it is never visited as a child.
+        if root_node.mesh_resource_id in self.mesh_data:
+            root_mesh_obj = bpy.data.objects.new(
+                self._node_name(root_node, "RootMesh"),
+                self.mesh_data[root_node.mesh_resource_id],
+            )
+            self._setup_object(root_mesh_obj, root_node, None, None)
         if root_node.curve_resource_id in self.curve_data:
             root_obj = bpy.data.objects.new(
                 self._node_name(root_node, "RootEdges"),
@@ -1012,11 +1103,19 @@ class SkpSceneImporter:
     def _build_cameras(self):
         if not self.import_cameras:
             return
-        pages = [
-            p for p in self.model.pages
-            if p.eye is not None and p.target is not None
-            and (not self.scene_filter or p.name == self.scene_filter)
-        ]
+        pages = []
+        for p in self.model.pages:
+            if p.eye is None or p.target is None:
+                continue
+            if self.scene_filter and p.name != self.scene_filter:
+                continue
+            # A scene saved without a camera direction (eye == target, e.g.
+            # the origin default some files carry) has no view to import;
+            # placing it anyway stacks a camera at the origin.
+            eye = Vector(p.eye) * INCH_TO_METER
+            if (Vector(p.target) * INCH_TO_METER - eye).length < 1e-6:
+                continue
+            pages.append(p)
         if not pages:
             if self.scene_filter:
                 _log(f"SketchUp scene '{self.scene_filter}' not found in this file.")
@@ -1040,11 +1139,15 @@ class SkpSceneImporter:
             obj = bpy.data.objects.new(f"{self.prefix}{page.name}", data)
             eye = Vector(page.eye) * INCH_TO_METER
             target = Vector(page.target) * INCH_TO_METER
-            obj.location = eye
-            obj.matrix_world = self._look_at(eye, target, page.up)
+            # Link first, then set matrix_basis: assigning matrix_world to
+            # an unlinked object is not reliable across Blender versions
+            # (5.x drops it on depsgraph evaluation, leaving the camera at
+            # the origin).  matrix_basis decomposes the same way for an
+            # unparented object and survives evaluation everywhere.
+            self.root_coll.objects.link(obj)
+            obj.matrix_basis = self._look_at(eye, target, page.up)
             obj["skp_imported"] = True
             obj["skp_scene"] = page.name
-            self.root_coll.objects.link(obj)
             if page.hidden_layers:
                 for layer in page.hidden_layers:
                     coll = self.layer_colls.get(layer)

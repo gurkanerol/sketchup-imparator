@@ -25,13 +25,21 @@ import re
 import time
 from array import array
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import _core
-from ._curves import _chain_loose_edges, _solve_run_arc
-from ._face_groups import FaceGroupContext, build_local_face_groups
+from ._curves import _prepare_definition_curves, _solve_run_arc
+from ._face_groups import (
+    FaceGroupContext,
+    build_local_face_groups,
+    resolve_color,
+    resolve_material,
+    resolve_transparency,
+    unpainted_style_colors,
+)
 from .errors import SkpParseError
-from .scene import SceneTexture, _sniff_image_mime
+from .model import Page, _convert_pages
+from .scene import SceneTexture, _original_image_mime, _sniff_image_mime, _warn_skipped_texture
 
 logger = logging.getLogger("openskp.instanced_scene")
 
@@ -77,7 +85,12 @@ class LocalPrimitive:
     normals: array
     uvs: array
     indices: array
+    # Triangle offsets for separately emitted back sides.
+    back_triangles: array = field(default_factory=lambda: array("I"), kw_only=True)
     material_index: int
+    # The back copies of faces with no paint on either side; see
+    # openskp.scene.GlbPrimitive.unpainted_back.
+    unpainted_back: bool = False
 
 
 @dataclass
@@ -178,6 +191,12 @@ class InstancedNode:
     properties: Dict[str, str] = field(default_factory=dict)
     # See openskp.scene.InstanceNode.attribute_dictionaries.
     attribute_dictionaries: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    # Whether this placement itself is hidden (SketchUp's "Hide" on this
+    # placement, not a tag/layer visibility toggle), matching
+    # Instance.hidden. False for the root; None when unset or on a scene
+    # read back with from_fragments, whose format carries no per-instance
+    # visibility.
+    hidden: Optional[bool] = None
     mesh_resource_id: Optional[str] = None
     curve_resource_id: Optional[str] = None
     children: List["InstancedNode"] = field(default_factory=list)
@@ -213,6 +232,11 @@ class InstancedScene:
     # this was never threaded through here even after that fix landed for
     # the baked path (openskp#272).
     layer_hidden: Dict[str, bool] = field(default_factory=dict)
+    unread_root_entities: int = 0
+    # Saved scenes (SketchUp's "Scenes" tabs), identical to SkpModel.pages.
+    # Camera eye/target/up and ortho_height stay in SketchUp's native Z-up
+    # frame and inches (unlike mesh_resources/matrix, which are Y-up metres).
+    pages: List[Page] = field(default_factory=list)
 
 
 def _to_gltf_matrix(m: List[float]) -> Tuple[float, ...]:
@@ -265,6 +289,12 @@ def _mul4(a: Tuple[float, ...], b: Tuple[float, ...]) -> Tuple[float, ...]:
 def build_instanced_scene(
     parsed: Dict[str, Any],
     name_override_keys: Sequence[str] = ("name", "label", "code"),
+    original_textures: bool = False,
+    unpainted_faces: str = "style",
+    include_curve_sets: bool = True,
+    include_hidden: bool = False,
+    *,
+    _bake_colorized_textures: bool = True,
 ) -> InstancedScene:
     """Build an instanced scene from already-parsed raw data.
 
@@ -299,29 +329,43 @@ def build_instanced_scene(
     def get_layer_color(name: str) -> Tuple[int, int, int]:
         return layer_colors.get(name, (136, 136, 136))
 
-    # Textures deduplicated by bytes, exactly as the baked path does.
-    textures: List[SceneTexture] = []
-    texture_index_by_key: Dict[str, int] = {}
+    style_colors = unpainted_style_colors(parsed, unpainted_faces)
 
-    def texture_index_for(tex: Optional[Dict[str, Any]]) -> Optional[int]:
+    # Textures deduplicated by full content, with an object-identity fast
+    # path per face, matching scene.py.
+    textures: List[SceneTexture] = []
+    texture_index_by_id: Dict[int, int] = {}
+    texture_index_by_bytes: Dict[bytes, int] = {}
+    kept_data_refs: List[Any] = []
+    skipped_textures: set = set()
+
+    def texture_index_for(tex: Optional[Dict[str, Any]], material_name: Optional[str] = None) -> Optional[int]:
         if not tex:
             return None
         data = tex.get("data")
         if not data:
             return None
-        mime_type = _sniff_image_mime(data)
-        if mime_type is None:
-            return None  # a format glTF cannot carry
-        key = f"{len(data)}:{data[:16].hex()}"
-        hit = texture_index_by_key.get(key)
+        hit = texture_index_by_id.get(id(data))
         if hit is not None:
             return hit
-        idx = len(textures)
-        textures.append(SceneTexture(data=data, mime_type=mime_type, filename=tex.get("filename", "")))
-        texture_index_by_key[key] = idx
+        mime_type = _sniff_image_mime(data)
+        if mime_type is None and original_textures:
+            mime_type = _original_image_mime(data)
+        if mime_type is None:
+            # a format glTF cannot carry: leave it out, but say so
+            _warn_skipped_texture(logger, skipped_textures, material_name, tex, data)
+            return None
+        data_bytes = data if isinstance(data, bytes) else bytes(data)
+        idx = texture_index_by_bytes.get(data_bytes)
+        if idx is None:
+            idx = len(textures)
+            textures.append(SceneTexture(data=data_bytes, mime_type=mime_type, filename=tex.get("filename", "")))
+            texture_index_by_bytes[data_bytes] = idx
+        kept_data_refs.append(data)
+        texture_index_by_id[id(data)] = idx
         return idx
 
-    color_to_material_index: Dict[Tuple[Tuple[int, int, int], bool, Optional[int], float], int] = {}
+    color_to_material_index: Dict[Tuple[Any, ...], int] = {}
     gltf_materials: List[Dict[str, Any]] = []
 
     def get_material_index(
@@ -329,8 +373,24 @@ def build_instanced_scene(
         double_sided: bool,
         texture_index: Optional[int],
         transparency: float = 1.0,
+        material_name: Optional[str] = None,
+        colorized: bool = False,
+        colorize_type: int = 0,
+        avg_rgb: Optional[Tuple[int, int, int]] = None,
     ) -> int:
-        key = (color, double_sided, texture_index, transparency)
+        effective_colorized = bool(colorized) and texture_index is not None
+        effective_colorize_type = int(colorize_type) if effective_colorized else 0
+        effective_avg_rgb = avg_rgb if effective_colorized else None
+        key = (
+            color,
+            double_sided,
+            texture_index,
+            transparency,
+            material_name,
+            effective_colorized,
+            effective_colorize_type,
+            effective_avg_rgb,
+        )
         if key in color_to_material_index:
             return color_to_material_index[key]
         idx = len(gltf_materials)
@@ -343,6 +403,19 @@ def build_instanced_scene(
         if texture_index is not None:
             pbr["baseColorTexture"] = {"index": texture_index}
         mat_dict: Dict[str, Any] = {"pbrMetallicRoughness": pbr}
+        if material_name:
+            mat_dict["name"] = material_name
+        if effective_colorized:
+            # A colourized copy shares its source material's image untinted;
+            # baseColorFactor is the target colour to re-tint it toward
+            # (colorize_type 0 = hue shift, 1 = greyscale then tint).
+            skp_extras: Dict[str, Any] = {
+                "colorized": True,
+                "colorize_type": effective_colorize_type,
+            }
+            if effective_avg_rgb is not None:
+                skp_extras["avg_color"] = list(effective_avg_rgb)
+            mat_dict["extras"] = {"sketchup": skp_extras}
         if double_sided:
             mat_dict["doubleSided"] = True
         # See scene.py's get_material_index for why: BLEND for genuinely
@@ -358,31 +431,129 @@ def build_instanced_scene(
 
     mesh_resources: List[InstancedMeshResource] = []
     resource_id_by_key: Dict[str, str] = {}
+    tex_id_by_obj: Dict[int, Tuple[bytes, int]] = {}
+    tex_id_by_bytes: Dict[bytes, int] = {}
+
+    def byte_content_key(data: bytes) -> int:
+        obj_id = id(data)
+        cached = tex_id_by_obj.get(obj_id)
+        if cached is not None and cached[0] is data:
+            return cached[1]
+        idx = tex_id_by_bytes.get(data)
+        if idx is None:
+            idx = len(tex_id_by_bytes)
+            tex_id_by_bytes[data] = idx
+        tex_id_by_obj[obj_id] = (data, idx)
+        return idx
+
+    def resolve_face_tag_color(layer_id: Any) -> Optional[Tuple[int, int, int]]:
+        fname = layer_id_to_name.get(layer_id, "") if layer_id else ""
+        if fname and fname != "Layer0":
+            return get_layer_color(fname)
+        return None
+
+    face_layer_summary_cache: Dict[Any, Tuple[Optional[str], bool]] = {}
+
+    def _face_layer_summary(def_id: Any) -> Tuple[Optional[str], bool]:
+        hit = face_layer_summary_cache.get(def_id)
+        if hit is not None or def_id in face_layer_summary_cache:
+            return hit  # type: ignore[return-value]
+        d = defs_dict.get(def_id)
+        if d is None or not d["builder"].faces:
+            res: Tuple[Optional[str], bool] = (None, False)
+            face_layer_summary_cache[def_id] = res
+            return res
+        all_same = True
+        has_untagged = False
+        common_name: Optional[str] = None
+        for f in d["builder"].faces.values():
+            lid = f.get("layer")
+            fname = layer_id_to_name.get(lid, "") if lid else ""
+            if fname == "Layer0":
+                fname = ""
+            if fname:
+                if common_name is None:
+                    common_name = fname
+                elif fname != common_name:
+                    all_same = False
+            else:
+                all_same = False
+                has_untagged = True
+        res = (common_name if all_same else None, has_untagged)
+        face_layer_summary_cache[def_id] = res
+        return res
 
     def mesh_resource_for(
-        def_id: Any, inherited_color: Optional[Tuple[int, int, int]], layer: str
+        def_id: Any,
+        inherited_color: Optional[Tuple[int, int, int]],
+        layer: str,
+        inherited_material: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         """Build (or reuse) the local-space mesh resource for a definition
         rendered in the given context. Returns ``None`` when the definition
         has no face geometry of its own.
 
-        Identity of a mesh resource: (definition, effective fallback color)
-        - the ONLY inputs that can change what
+        Identity of a mesh resource: (definition, effective fallback color,
+        inherited material name, opacity, colorize state, texture bytes and
+        tile scale) - every input that can change what
         ``_face_groups.build_local_face_groups`` produces for this
-        definition, since (faithfully to the baked path this was extracted
-        from - see ``_face_groups.py``'s own docstring) it resolves each
-        face's material from the face's OWN material id only, never from an
-        instance's painted material. Caching on the definition id alone
-        would still be wrong: the same definition renders a different
-        fallback color depending on the layer/paint context it's placed in,
-        and merging those would silently repaint geometry.
+        definition. Caching on definition + colour + name alone would still
+        collide when two materials share a name and RGB (for example, distinct
+        VFF material folders with the same display name) yet differ in texture
+        image, tile size, or transparency.
         """
         d = defs_dict.get(def_id)
         if d is None or not d["builder"].faces:
             return None
 
-        fallback_color = inherited_color if inherited_color is not None else get_layer_color(layer)
-        key = f"{def_id}|{fallback_color[0]},{fallback_color[1]},{fallback_color[2]}"
+        face_tag_color_fn: Optional[Callable[[Any], Optional[Tuple[int, int, int]]]] = None
+        color_part: str
+        if inherited_color is not None:
+            fallback_color = fallback_back_color = inherited_color
+            color_part = f"{fallback_color[0]},{fallback_color[1]},{fallback_color[2]}"
+        elif style_colors is not None:
+            fallback_color, fallback_back_color = style_colors
+            color_part = f"{fallback_color[0]},{fallback_color[1]},{fallback_color[2]}"
+            if fallback_back_color != fallback_color:
+                color_part += f"/{fallback_back_color[0]},{fallback_back_color[1]},{fallback_back_color[2]}"
+        else:
+            uniform_layer, has_untagged = _face_layer_summary(def_id)
+            color_layer = uniform_layer if uniform_layer is not None else layer
+            fallback_color = fallback_back_color = get_layer_color(color_layer)
+            if inherited_material is None:
+                face_tag_color_fn = resolve_face_tag_color
+            color_part = (
+                f"{fallback_color[0]},{fallback_color[1]},{fallback_color[2]}"
+                if (has_untagged or uniform_layer is not None or inherited_material is not None)
+                else "tags"
+            )
+        key = f"{def_id}|{color_part}"
+        if inherited_material is not None:
+            tex = inherited_material.get("texture")
+            if tex:
+                raw_data = tex.get("data")
+                data_key = str(byte_content_key(bytes(raw_data))) if raw_data else "-"
+                tw = tex.get("x_scale")
+                th = tex.get("y_scale")
+                tile_w = tw if tw and tw > 1e-9 else 1.0
+                tile_h = th if th and th > 1e-9 else 1.0
+                raw_avg = tex.get("avg_color")
+                avg_part = (
+                    f"{int(raw_avg[0])},{int(raw_avg[1])},{int(raw_avg[2])}"
+                    if raw_avg is not None and len(raw_avg) >= 3
+                    else "-"
+                )
+                tex_part = f"{data_key}:{tile_w!r}x{tile_h!r}:{avg_part}"
+            else:
+                tex_part = "-"
+            colorized_flag = 1 if inherited_material.get("colorized") else 0
+            colorize_type = int(inherited_material.get("colorize_type") or 0)
+            key += (
+                f"|{inherited_material.get('name', '')}"
+                f"|{resolve_transparency(inherited_material)!r}"
+                f"|{colorized_flag}:{colorize_type}"
+                f"|{tex_part}"
+            )
         hit = resource_id_by_key.get(key)
         if hit is not None:
             return hit
@@ -396,11 +567,17 @@ def build_instanced_scene(
                 texture_index_for=texture_index_for,
                 fallback_color=fallback_color,
                 definition_id=def_id,
+                fallback_material=inherited_material,
+                fallback_back_color=fallback_back_color,
+                face_tag_color=face_tag_color_fn,
+                include_hidden=include_hidden,
             ),
         )
 
         primitives: List[LocalPrimitive] = []
-        for (color, double_sided, tex_index, transparency), group in face_groups.items():
+        for (
+            color, double_sided, tex_index, transparency, material_name, unpainted_back
+        ), group in face_groups.items():
             local_faces = group["local_faces"]
             if not local_faces:
                 continue
@@ -449,7 +626,13 @@ def build_instanced_scene(
                     normals=normals,
                     uvs=uvs,
                     indices=indices,
-                    material_index=get_material_index(color, double_sided, tex_index, transparency),
+                    back_triangles=group["back_triangles"],
+                    material_index=get_material_index(
+                        color, double_sided, tex_index, transparency,
+                        material_name, group["colorized"], group["colorize_type"],
+                        group.get("avg_rgb"),
+                    ),
+                    unpainted_back=unpainted_back,
                 )
             )
 
@@ -470,109 +653,60 @@ def build_instanced_scene(
         return resource_id
 
     curve_resources: List[InstancedCurveResource] = []
-    curve_resource_id_by_key: Dict[str, str] = {}
+    curve_resource_id_by_key: Dict[str, Optional[str]] = {}
+    prepared_local_curves_cache: Dict[Any, List[Tuple[List[Tuple[float, float, float]], bool, Optional[str], Optional[Dict[str, Any]]]]] = {}
 
     def curve_resource_for(def_id: Any, layer: str) -> Optional[str]:
         """Build (or reuse) the local-space loose-edge resource for a
         definition in the given inherited-layer context. Returns ``None``
         when the definition has no loose edges of its own.
-
-        Mirrors :func:`mesh_resource_for` exactly, one level simpler: a
-        loose edge has no paint-color equivalent to resolve, only a layer,
-        and that layer can be inherited the same contextual way an
-        unpainted face's color is - so the cache key is (definition,
-        effective fallback layer), same reasoning as the mesh case.
-
-        This is deliberately independent of whether the definition also
-        has face geometry (unlike the historical `if builder.faces:` gate
-        in ``scene.py``'s baked path before openskp#316): a definition can
-        be *entirely* loose edges (a structural-framing/light-gauge-steel
-        member drawn as a construction line, not a solid), and such a
-        definition contributing nothing to the instanced scene at all was
-        exactly the gap this closes.
         """
+        if not include_curve_sets:
+            return None
         d = defs_dict.get(def_id)
         if d is None:
             return None
-        builder = d["builder"]
-        runs = _chain_loose_edges(builder)
-        if not runs:
+
+        uniform_layer, _ = _face_layer_summary(def_id)
+        effective_layer = (
+            (uniform_layer if uniform_layer is not None else layer)
+            if layer == "Layer0"
+            else layer
+        )
+
+        key = f"{def_id}|{effective_layer}"
+        if key in curve_resource_id_by_key:
+            return curve_resource_id_by_key[key]
+
+        local_runs = prepared_local_curves_cache.get(def_id)
+        if local_runs is None:
+            builder = d["builder"]
+            prepared_runs, curve_counts = _prepare_definition_curves(builder, layer_id_to_name)
+            local_runs = []
+            for eids, local_verts, closed, explicit_layer in prepared_runs:
+                pts = [
+                    (round(v[0] * INCHES_TO_M, 6),
+                     round(v[2] * INCHES_TO_M, 6),
+                     round(-v[1] * INCHES_TO_M, 6))
+                    for v in local_verts
+                ]
+                arc = _solve_run_arc(builder, eids, None, pts, closed, curve_counts)
+                local_runs.append((pts, closed, explicit_layer, arc))
+            prepared_local_curves_cache[def_id] = local_runs
+
+        if not local_runs:
+            curve_resource_id_by_key[key] = None
             return None
 
-        key = f"{def_id}|{layer}"
-        hit = curve_resource_id_by_key.get(key)
-        if hit is not None:
-            return hit
-
-        # A definition's OWN faces (if any) carry their own layer and take
-        # priority over the caller's inherited one - the same override
-        # mesh_resource_for's caller applies before calling in here (see
-        # the `if builder.faces:` block in scene.py's instantiate(), which
-        # reassigns its local `parent_layer` the same way before ITS loose-
-        # edge block runs). Missing this produced a real, caught-by-testing
-        # bug: a mixed mesh+loose-edge definition's loose edges fell back to
-        # whatever layer the CALLING instance happened to inherit, instead
-        # of the definition's own dominant face layer - verified wrong
-        # against gondola_v20.skp ('Gondulas Laterais' expected, 'Layer0'
-        # produced) before this fallback was added.
-        effective_layer = layer
-        if builder.faces:
-            face_layer_counts: Dict[Any, int] = {}
-            for face in builder.faces.values():
-                face_layer = face.get("layer")
-                if face_layer:
-                    face_layer_counts[face_layer] = face_layer_counts.get(face_layer, 0) + 1
-            if face_layer_counts:
-                top_layer = max(face_layer_counts, key=face_layer_counts.get)
-                effective_layer = layer_id_to_name.get(top_layer, layer)
-
-        edge_layers = getattr(builder, "edge_layers", None) or {}
-        curves: List[LocalCurve] = []
-        for eids, chain, closed in runs:
-            pts: List[Tuple[float, float, float]] = []
-            complete = True
-            for vk in chain:
-                v = builder.vertices.get(vk)
-                if v is None:
-                    complete = False
-                    break
-                # Local space: no instance matrix, matching LocalPrimitive -
-                # only the inches->metres scale and SketchUp Z-up -> glTF
-                # Y-up axis swap, the same fixed conventions used there.
-                pts.append((round(v[0] * INCHES_TO_M, 6),
-                            round(v[2] * INCHES_TO_M, 6),
-                            round(-v[1] * INCHES_TO_M, 6)))
-            # A dangling vertex key would silently shorten the run, turning
-            # a parsing gap into a plausible-looking polyline. Drop the run
-            # instead - a missing curve is honest, a truncated one is not.
-            if not complete or len(pts) < 2:
-                continue
-
-            # A run whose edges disagree on layer resolves to the majority,
-            # same rule mesh_resource_for's faces use for the same reason.
-            lc: Dict[Any, int] = {}
-            for eid in eids:
-                edge_layer = edge_layers.get(eid)
-                if edge_layer:
-                    lc[edge_layer] = lc.get(edge_layer, 0) + 1
-            run_layer = effective_layer
-            if lc:
-                run_layer = layer_id_to_name.get(max(lc, key=lc.get), effective_layer)
-
-            curves.append(
-                LocalCurve(
-                    points_m=pts,
-                    closed=closed,
-                    layer=run_layer,
-                    # matrix=None: local space, same reasoning as the point
-                    # loop above - the frame's own axes get only the axis
-                    # swap, no per-instance transform.
-                    arc=_solve_run_arc(builder, eids, None, pts, closed),
-                )
+        curves = [
+            LocalCurve(
+                points_m=pts,
+                closed=closed,
+                layer=explicit_layer if explicit_layer is not None else effective_layer,
+                arc=arc,
             )
-
-        if not curves:
-            return None
+            for pts, closed, explicit_layer, arc in local_runs
+        ]
 
         resource_id = f"curve_{len(curve_resources)}"
         curve_resources.append(
@@ -591,6 +725,7 @@ def build_instanced_scene(
         current_matrix: List[float],
         parent_layer: str,
         inherited_color: Optional[Tuple[int, int, int]],
+        inherited_material: Optional[Dict[str, Any]] = None,
     ) -> List[InstancedNode]:
         """Walk a definition's placed instances, emitting one node each.
 
@@ -609,9 +744,21 @@ def build_instanced_scene(
 
             l_name = parent_layer
             inst_color = inherited_color
+            inst_material = inherited_material
             properties: Dict[str, str] = dict(inst.get("properties") or {})
+            raw_attr_dicts = inst.get("attribute_dictionaries")
             attribute_dicts: Dict[str, Dict[str, str]] = {}
             name_override: Optional[str] = None
+
+            # A classic (pre-2021) instance has no D007: its own tag and paint
+            # were read with it.
+            l_name = layer_id_to_name.get(inst.get("layer_id"), l_name)
+            painted = resolve_material(
+                inst.get("material_id"), material_id_to_name, materials, materials_by_folder
+            )
+            if painted:
+                inst_color = resolve_color(painted)
+                inst_material = painted
 
             d007 = next((c for c in inst["children"] if c["tag"] == "D007"), None)
             if d007:
@@ -624,36 +771,42 @@ def build_instanced_scene(
                 d107 = next((c for c in d007["children"] if c["tag"] == "D107"), None)
                 if d107:
                     inst_mat_id = _core.parse_var_int(d107["payload"], 0, len(d107["payload"]))
-                    mat_name = material_id_to_name.get(inst_mat_id)
-                    mat = materials.get(mat_name) or materials_by_folder.get(mat_name)
-                    if mat:
+                    mat = resolve_material(
+                        inst_mat_id, material_id_to_name, materials, materials_by_folder
+                    )
+                    if mat is not None:
                         c = mat["color"]
                         inst_color = (c["r"], c["g"], c["b"])
+                        inst_material = mat
 
                 try:
-                    all_dicts = _core.extract_attribute_dictionaries(d007)
-                    dynamic = all_dicts.get("dynamic_attributes", {})
+                    raw_attr_dicts = _core.extract_attribute_dictionaries(d007)
+                    dynamic = raw_attr_dicts.get("dynamic_attributes", {})
                     properties = {k: _core._stringify_vff_attr_value(v) for k, v in dynamic.items()}
-                    # See openskp.scene.build_scene's identical loop for why
-                    # SU_InstanceSet is skipped and name/label/code take
-                    # priority as the display-name override.
-                    for dict_name, entries in all_dicts.items():
-                        if dict_name in ("dynamic_attributes", "SU_InstanceSet"):
-                            continue
-                        attribute_dicts[dict_name] = {
-                            k: _core._stringify_vff_attr_value(v) for k, v in entries.items()
-                        }
-                        if name_override is None:
-                            for key in name_override_keys:
-                                val = entries.get(key)
-                                if val:
-                                    name_override = str(val)
-                                    break
                 except Exception:
+                    raw_attr_dicts = None
                     logger.debug(
                         "Failed to extract attribute dictionaries for instance %r (ref_idx=%r)",
                         inst.get("name"), ref_idx, exc_info=True,
                     )
+
+            # See openskp.scene.build_scene's identical loop for why
+            # SU_InstanceSet is skipped and name/label/code take priority as
+            # the display-name override.
+            if raw_attr_dicts:
+                for dict_name, entries in raw_attr_dicts.items():
+                    if dict_name in ("dynamic_attributes", "SU_InstanceSet"):
+                        continue
+                    attribute_dicts[dict_name] = {
+                        k: _core._stringify_vff_attr_value(v) for k, v in entries.items()
+                    }
+                    if name_override is None:
+                        for key in name_override_keys:
+                            if key in entries and entries[key] is not None:
+                                s = _core._stringify_vff_attr_value(entries[key])
+                                if s:
+                                    name_override = s
+                                    break
 
             def_name = (defs_dict.get(ref_idx) or {}).get("name") or ""
             # Fallback order: an attribute-dict name/label/code override,
@@ -679,8 +832,14 @@ def build_instanced_scene(
                     stage="build_scene", definition_id=ref_idx,
                 )
             active_definitions.add(ref_idx)
-            children = walk(ref_idx, new_matrix, l_name, inst_color)
+            children = walk(ref_idx, new_matrix, l_name, inst_color, inst_material)
             active_definitions.discard(ref_idx)
+
+            node_layer = l_name
+            if l_name == "Layer0" and not children and ref_idx in defs_dict:
+                child_uniform, _ = _face_layer_summary(ref_idx)
+                if child_uniform is not None:
+                    node_layer = child_uniform
 
             tx = new_matrix[9] * INCHES_TO_MM if len(new_matrix) > 9 else 0.0
             ty = new_matrix[10] * INCHES_TO_MM if len(new_matrix) > 10 else 0.0
@@ -691,13 +850,14 @@ def build_instanced_scene(
                     name=display_name,
                     name_is_generated=name_is_generated,
                     definition_name=def_name,
-                    layer=l_name,
+                    layer=node_layer,
                     matrix=_to_gltf_matrix(inst["matrix"]),
                     position_mm=(round(tx, 2), round(ty, 2), round(tz, 2)),
                     properties=properties,
                     attribute_dictionaries=attribute_dicts,
                     guid=inst.get("ref_guid") or "",
-                    mesh_resource_id=mesh_resource_for(ref_idx, inst_color, l_name),
+                    hidden=bool(inst.get("hidden", False)),
+                    mesh_resource_id=mesh_resource_for(ref_idx, inst_color, l_name, inst_material),
                     curve_resource_id=curve_resource_for(ref_idx, l_name),
                     children=children,
                 )
@@ -721,6 +881,7 @@ def build_instanced_scene(
         matrix=IDENTITY_GLTF,
         position_mm=(0.0, 0.0, 0.0),
         properties={},
+        hidden=False,
         mesh_resource_id=root_mesh_resource_id,
         curve_resource_id=root_curve_resource_id,
         children=root_children,
@@ -798,6 +959,13 @@ def build_instanced_scene(
             center=((b_min[0] + b_max[0]) / 2, (b_min[1] + b_max[1]) / 2, (b_min[2] + b_max[2]) / 2),
         )
 
+    if _bake_colorized_textures and textures:
+        from .export import glb as _glb_mod
+
+        textures, gltf_materials = _glb_mod._bake_scene_textures(
+            textures, gltf_materials, log=logger
+        )
+
     logger.info(
         "Instanced scene build complete: %d instances, %d mesh resources, "
         "%d curve resources (%.2fs)",
@@ -813,4 +981,6 @@ def build_instanced_scene(
         gltf_materials=gltf_materials,
         textures=textures,
         layer_hidden=dict(parsed.get("layer_hidden") or {}),
+        unread_root_entities=int(parsed.get("unread_root_entities", 0)),
+        pages=_convert_pages(parsed),
     )
